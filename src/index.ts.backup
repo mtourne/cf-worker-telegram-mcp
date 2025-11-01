@@ -1,0 +1,885 @@
+import { McpAgent } from "agents/mcp";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { z } from "zod";
+import { Hono } from "hono";
+import { createDb } from "./db/client";
+import { TelegramClientWrapper } from "./telegram/client";
+import { Api } from "telegram/tl";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import { authHtml } from "./ui/auth";
+
+// Define our MCP agent with Telegram tools
+export class TelegramMCP extends McpAgent {
+	server = new McpServer({
+		name: "Telegram MCP Server",
+		version: "1.0.0",
+	});
+
+	private telegramClient!: TelegramClientWrapper;
+	private db!: ReturnType<typeof createDb>;
+	private workerEnv!: Env;
+	private initialized = false;
+
+	async initialize(env: Env) {
+		if (this.initialized) return;
+
+		this.workerEnv = env;
+		this.db = createDb(this.ctx.storage);
+
+		// Initialize Telegram client
+		const apiId = Number.parseInt(env.TELEGRAM_API_ID, 10);
+		const apiHash = env.TELEGRAM_API_HASH;
+		const phoneNumber = env.TELEGRAM_PHONE;
+
+		if (!apiId || !apiHash || !phoneNumber) {
+			throw new Error("Missing Telegram credentials in environment");
+		}
+
+		this.telegramClient = new TelegramClientWrapper(
+			this.db,
+			apiId,
+			apiHash,
+			phoneNumber,
+		);
+
+		await this.telegramClient.initialize();
+		this.initialized = true;
+	}
+
+	async init() {
+		// Send message tool
+		this.server.tool(
+			"send_message",
+			{
+				chat: z.string().describe("Username, phone number, or chat ID"),
+				message: z.string().describe("Message text to send"),
+				file: z.string().optional().describe("Path to file to send"),
+				replyTo: z.number().optional().describe("Message ID to reply to"),
+			},
+			async ({ chat, message, file, replyTo }) => {
+				try {
+					if (!(await this.telegramClient.isAuthenticated())) {
+						return {
+							content: [
+								{
+									type: "text",
+									text: "Error: Not authenticated. Please authenticate first.",
+								},
+							],
+						};
+					}
+
+					const client = this.telegramClient.getClient();
+					const result = await client.sendMessage(chat, {
+						message,
+						file: file || undefined,
+						replyTo: replyTo || undefined,
+					});
+
+					return {
+						content: [
+							{
+								type: "text",
+								text: `Message sent successfully. Message ID: ${result.id}`,
+							},
+						],
+					};
+				} catch (error: any) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: `Error sending message: ${error.message}`,
+							},
+						],
+					};
+				}
+			},
+		);
+
+		// Edit message tool
+		this.server.tool(
+			"edit_message",
+			{
+				chat: z.string().describe("Username, phone number, or chat ID"),
+				messageId: z.number().describe("ID of the message to edit"),
+				newText: z.string().describe("New message text"),
+			},
+			async ({ chat, messageId, newText }) => {
+				try {
+					if (!(await this.telegramClient.isAuthenticated())) {
+						return {
+							content: [
+								{
+									type: "text",
+									text: "Error: Not authenticated. Please authenticate first.",
+								},
+							],
+						};
+					}
+
+					const client = this.telegramClient.getClient();
+					await client.editMessage(chat, {
+						message: messageId,
+						text: newText,
+					});
+
+					return {
+						content: [
+							{
+								type: "text",
+								text: `Message ${messageId} edited successfully`,
+							},
+						],
+					};
+				} catch (error: any) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: `Error editing message: ${error.message}`,
+							},
+						],
+					};
+				}
+			},
+		);
+
+		// Delete message tool
+		this.server.tool(
+			"delete_message",
+			{
+				chat: z.string().describe("Username, phone number, or chat ID"),
+				messageIds: z
+					.array(z.number())
+					.describe("Array of message IDs to delete"),
+			},
+			async ({ chat, messageIds }) => {
+				try {
+					if (!(await this.telegramClient.isAuthenticated())) {
+						return {
+							content: [
+								{
+									type: "text",
+									text: "Error: Not authenticated. Please authenticate first.",
+								},
+							],
+						};
+					}
+
+					const client = this.telegramClient.getClient();
+					await client.deleteMessages(chat, messageIds, {
+						revoke: true,
+					});
+
+					return {
+						content: [
+							{
+								type: "text",
+								text: `Successfully deleted ${messageIds.length} message(s)`,
+							},
+						],
+					};
+				} catch (error: any) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: `Error deleting messages: ${error.message}`,
+							},
+						],
+					};
+				}
+			},
+		);
+
+		// Get messages tool
+		this.server.tool(
+			"get_messages",
+			{
+				chat: z.string().describe("Username, phone number, or chat ID"),
+				limit: z
+					.number()
+					.default(10)
+					.describe("Number of messages to retrieve"),
+				offsetId: z
+					.number()
+					.optional()
+					.describe("Message ID to start from (for pagination)"),
+				startDate: z
+					.string()
+					.optional()
+					.describe("Start date for filtering (ISO 8601 format)"),
+				endDate: z
+					.string()
+					.optional()
+					.describe("End date for filtering (ISO 8601 format)"),
+				unread: z
+					.boolean()
+					.optional()
+					.describe("Filter to only unread messages"),
+				markAsRead: z
+					.boolean()
+					.optional()
+					.describe("Mark retrieved messages as read"),
+			},
+			async ({
+				chat,
+				limit,
+				offsetId,
+				startDate,
+				endDate,
+				unread,
+				markAsRead,
+			}) => {
+				try {
+					if (!(await this.telegramClient.isAuthenticated())) {
+						return {
+							content: [
+								{
+									type: "text",
+									text: "Error: Not authenticated. Please authenticate first.",
+								},
+							],
+						};
+					}
+
+					const client = this.telegramClient.getClient();
+
+					// Build the options object
+					const options: any = {
+						limit,
+						offsetId,
+					};
+
+					// Handle date filtering with offsetDate
+					if (endDate) {
+						options.offsetDate = Math.floor(new Date(endDate).getTime() / 1000);
+					}
+
+					// Get messages
+					let messages = await client.getMessages(chat, options);
+
+					// Filter by start date if provided
+					if (startDate) {
+						const startTimestamp = new Date(startDate).getTime() / 1000;
+						messages = messages.filter(
+							(msg) => msg && msg.date >= startTimestamp,
+						);
+					}
+
+					// Filter by unread status if requested
+					// Note: In gramjs, checking unread status requires comparing message IDs
+					// with dialog read state. For simplicity, we filter by messages not sent by us.
+					if (unread) {
+						messages = messages.filter((msg) => msg && !msg.out);
+					}
+
+					// Mark as read if requested
+					if (markAsRead && messages.length > 0) {
+						await client.markAsRead(chat);
+					}
+
+					const formattedMessages = messages
+						.map((msg) => {
+							if (!msg || !msg.message) return null;
+							return {
+								id: msg.id,
+								text: msg.message,
+								date: msg.date,
+								senderId: msg.senderId?.toString(),
+								replyTo: msg.replyTo?.replyToMsgId,
+								out: msg.out, // Whether message is outgoing (sent by us)
+							};
+						})
+						.filter(Boolean);
+
+					return {
+						content: [
+							{
+								type: "text",
+								text: JSON.stringify(formattedMessages, null, 2),
+							},
+						],
+					};
+				} catch (error: any) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: `Error getting messages: ${error.message}`,
+							},
+						],
+					};
+				}
+			},
+		);
+
+		// Search dialogs tool
+		this.server.tool(
+			"search_dialogs",
+			{
+				query: z.string().describe("Search query for dialogs"),
+				limit: z.number().default(10).describe("Number of results to return"),
+				globalSearch: z
+					.boolean()
+					.optional()
+					.describe(
+						"Search globally for users/groups/channels (not just existing dialogs)",
+					),
+			},
+			async ({ query, limit, globalSearch }) => {
+				try {
+					if (!(await this.telegramClient.isAuthenticated())) {
+						return {
+							content: [
+								{
+									type: "text",
+									text: "Error: Not authenticated. Please authenticate first.",
+								},
+							],
+						};
+					}
+
+					const client = this.telegramClient.getClient();
+					let formattedDialogs: any[] = [];
+
+					if (globalSearch) {
+						// Use global search to find users, groups, and channels
+						const result = await client.invoke(
+							new Api.contacts.Search({
+								q: query,
+								limit,
+							}),
+						);
+
+						// Format users from search results
+						const users = result.users.map((user: any) => {
+							if (!user || user.className !== "User") return null;
+							return {
+								id: user.id?.toString(),
+								title:
+									user.username ||
+									`${user.firstName || ""} ${user.lastName || ""}`.trim(),
+								username: user.username,
+								isUser: true,
+								isGroup: false,
+								isChannel: false,
+							};
+						});
+
+						// Format chats from search results
+						const chats = result.chats.map((chat: any) => {
+							if (!chat) return null;
+							return {
+								id: chat.id?.toString(),
+								title: chat.title || chat.username,
+								username: chat.username,
+								isUser: false,
+								isGroup: chat.className === "Chat",
+								isChannel: chat.className === "Channel",
+							};
+						});
+
+						formattedDialogs = [...users, ...chats]
+							.filter(Boolean)
+							.slice(0, limit);
+					} else {
+						// Local search in existing dialogs
+						const dialogs = await client.getDialogs({ limit: 100 });
+
+						const filtered = dialogs
+							.filter((dialog) => {
+								const title = dialog.title || dialog.name || "";
+								return title.toLowerCase().includes(query.toLowerCase());
+							})
+							.slice(0, limit);
+
+						formattedDialogs = filtered.map((dialog) => ({
+							id: dialog.id?.toString(),
+							title: dialog.title || dialog.name,
+							isUser: dialog.isUser,
+							isGroup: dialog.isGroup,
+							isChannel: dialog.isChannel,
+						}));
+					}
+
+					return {
+						content: [
+							{
+								type: "text",
+								text: JSON.stringify(formattedDialogs, null, 2),
+							},
+						],
+					};
+				} catch (error: any) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: `Error searching dialogs: ${error.message}`,
+							},
+						],
+					};
+				}
+			},
+		);
+
+		// Message from link tool
+		this.server.tool(
+			"message_from_link",
+			{
+				link: z
+					.string()
+					.describe("Telegram message link (e.g., t.me/channel/123)"),
+			},
+			async ({ link }) => {
+				try {
+					if (!(await this.telegramClient.isAuthenticated())) {
+						return {
+							content: [
+								{
+									type: "text",
+									text: "Error: Not authenticated. Please authenticate first.",
+								},
+							],
+						};
+					}
+
+					// Parse the link to extract channel and message ID
+					const match = link.match(/t\.me\/([^/]+)\/(\d+)/);
+					if (!match) {
+						return {
+							content: [
+								{
+									type: "text",
+									text: "Error: Invalid Telegram link format",
+								},
+							],
+						};
+					}
+
+					const [, channel, messageId] = match;
+					const client = this.telegramClient.getClient();
+
+					const messages = await client.getMessages(channel, {
+						ids: [Number.parseInt(messageId)],
+					});
+
+					if (!messages || messages.length === 0) {
+						return {
+							content: [
+								{
+									type: "text",
+									text: "Error: Message not found",
+								},
+							],
+						};
+					}
+
+					const msg = messages[0];
+					const formattedMessage = {
+						id: msg.id,
+						text: msg.message,
+						date: msg.date,
+						senderId: msg.senderId?.toString(),
+					};
+
+					return {
+						content: [
+							{
+								type: "text",
+								text: JSON.stringify(formattedMessage, null, 2),
+							},
+						],
+					};
+				} catch (error: any) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: `Error getting message from link: ${error.message}`,
+							},
+						],
+					};
+				}
+			},
+		);
+
+		// Get draft tool
+		this.server.tool(
+			"get_draft",
+			{
+				chat: z.string().describe("Username, phone number, or chat ID"),
+			},
+			async ({ chat }) => {
+				try {
+					if (!(await this.telegramClient.isAuthenticated())) {
+						return {
+							content: [
+								{
+									type: "text",
+									text: "Error: Not authenticated. Please authenticate first.",
+								},
+							],
+						};
+					}
+
+					const client = this.telegramClient.getClient();
+					const entity = await client.getEntity(chat);
+					const inputPeer = await client.getInputEntity(chat);
+					const peer = await client.invoke(
+						new Api.messages.GetPeerDialogs({
+							peers: [
+								new Api.InputDialogPeer({
+									peer: inputPeer,
+								}),
+							],
+						}),
+					);
+
+					const dialog = peer.dialogs[0];
+					if (dialog && "draft" in dialog && dialog.draft) {
+						const draft = dialog.draft as Api.DraftMessage;
+						return {
+							content: [
+								{
+									type: "text",
+									text: draft.message || "Empty draft",
+								},
+							],
+						};
+					}
+
+					return {
+						content: [
+							{
+								type: "text",
+								text: "No draft found",
+							},
+						],
+					};
+				} catch (error: any) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: `Error getting draft: ${error.message}`,
+							},
+						],
+					};
+				}
+			},
+		);
+
+		// Set draft tool
+		this.server.tool(
+			"set_draft",
+			{
+				chat: z.string().describe("Username, phone number, or chat ID"),
+				message: z
+					.string()
+					.optional()
+					.describe("Draft message text (empty to clear)"),
+			},
+			async ({ chat, message }) => {
+				try {
+					if (!(await this.telegramClient.isAuthenticated())) {
+						return {
+							content: [
+								{
+									type: "text",
+									text: "Error: Not authenticated. Please authenticate first.",
+								},
+							],
+						};
+					}
+
+					const client = this.telegramClient.getClient();
+					const entity = await client.getEntity(chat);
+
+					await client.invoke(
+						new Api.messages.SaveDraft({
+							peer: entity,
+							message: message || "",
+						}),
+					);
+
+					return {
+						content: [
+							{
+								type: "text",
+								text: message ? "Draft saved successfully" : "Draft cleared",
+							},
+						],
+					};
+				} catch (error: any) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: `Error setting draft: ${error.message}`,
+							},
+						],
+					};
+				}
+			},
+		);
+
+		// Media download tool
+		this.server.tool(
+			"media_download",
+			{
+				chat: z.string().describe("Username, phone number, or chat ID"),
+				messageId: z.number().describe("ID of the message with media"),
+			},
+			async ({ chat, messageId }) => {
+				try {
+					if (!(await this.telegramClient.isAuthenticated())) {
+						return {
+							content: [
+								{
+									type: "text",
+									text: "Error: Not authenticated. Please authenticate first.",
+								},
+							],
+						};
+					}
+
+					const client = this.telegramClient.getClient();
+					const messages = await client.getMessages(chat, {
+						ids: [messageId],
+					});
+
+					if (!messages || messages.length === 0 || !messages[0].media) {
+						return {
+							content: [
+								{
+									type: "text",
+									text: "Error: Message not found or has no media",
+								},
+							],
+						};
+					}
+
+					const message = messages[0];
+
+					// Download to /tmp
+					const fileName = `telegram_media_${Date.now()}`;
+					const filePath = path.join("/tmp", fileName);
+
+					const buffer = await client.downloadMedia(message, {
+						outputFile: filePath,
+					});
+
+					if (!buffer) {
+						return {
+							content: [
+								{
+									type: "text",
+									text: "Error: Failed to download media",
+								},
+							],
+						};
+					}
+
+					// Read the file and convert to base64
+					const fileBuffer = await fs.readFile(filePath);
+					const base64 = fileBuffer.toString("base64");
+
+					// Clean up
+					await fs.unlink(filePath);
+
+					// Determine media type
+					let mediaType = "unknown";
+					let mimeType = "application/octet-stream";
+
+					if (message.photo) {
+						mediaType = "photo";
+						mimeType = "image/jpeg";
+					} else if (message.document) {
+						mediaType = "document";
+						const doc = message.document as Api.Document;
+						mimeType = doc.mimeType || "application/octet-stream";
+					} else if (message.video) {
+						mediaType = "video";
+						mimeType = "video/mp4";
+					}
+
+					return {
+						content: [
+							{
+								type: "text",
+								text: JSON.stringify(
+									{
+										mediaType,
+										mimeType,
+										base64Data: base64,
+										size: fileBuffer.length,
+									},
+									null,
+									2,
+								),
+							},
+						],
+					};
+				} catch (error: any) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: `Error downloading media: ${error.message}`,
+							},
+						],
+					};
+				}
+			},
+		);
+	}
+
+	// Authentication endpoints
+	async handleAuthRequest(
+		request: Request,
+		authSecretPath: string,
+		credentials: {
+			apiId: string;
+			apiHash: string;
+			phoneNumber: string;
+		},
+	): Promise<Response> {
+		// Ensure DO is initialized
+		if (!this.initialized) {
+			// Create a minimal env object for initialization
+			const env = {
+				TELEGRAM_API_ID: credentials.apiId,
+				TELEGRAM_API_HASH: credentials.apiHash,
+				TELEGRAM_PHONE: credentials.phoneNumber,
+			} as Env;
+			await this.initialize(env);
+		}
+
+		const url = new URL(request.url);
+		const authPath = `/${authSecretPath}`;
+
+		// Serve the auth UI
+		if (url.pathname === authPath && request.method === "GET") {
+			return new Response(authHtml, {
+				headers: { "Content-Type": "text/html" },
+			});
+		}
+
+		// Get auth status
+		if (url.pathname === `${authPath}/status` && request.method === "GET") {
+			const state = await this.telegramClient.getAuthState();
+			return new Response(JSON.stringify({ state }), {
+				headers: { "Content-Type": "application/json" },
+			});
+		}
+
+		// Start auth
+		if (url.pathname === `${authPath}/start` && request.method === "POST") {
+			try {
+				const result = await this.telegramClient.startAuth();
+				return new Response(JSON.stringify(result), {
+					headers: { "Content-Type": "application/json" },
+				});
+			} catch (error: any) {
+				return new Response(JSON.stringify({ error: error.message }), {
+					status: 400,
+					headers: { "Content-Type": "application/json" },
+				});
+			}
+		}
+
+		// Verify code
+		if (url.pathname === `${authPath}/verify` && request.method === "POST") {
+			try {
+				const body = (await request.json()) as {
+					code: string;
+					password?: string;
+				};
+				await this.telegramClient.submitPhoneCode(body.code, body.password);
+				return new Response(JSON.stringify({ success: true }), {
+					headers: { "Content-Type": "application/json" },
+				});
+			} catch (error: any) {
+				return new Response(JSON.stringify({ error: error.message }), {
+					status: 400,
+					headers: { "Content-Type": "application/json" },
+				});
+			}
+		}
+
+		return new Response("Not found", { status: 404 });
+	}
+}
+
+export default {
+	async fetch(request: Request, env: Env, ctx: ExecutionContext) {
+		const app = new Hono();
+		const authPath = `/${env.AUTH_SECRET_PATH}`;
+
+		// Get Durable Object ID (using a single global instance)
+		const id = env.MCP_OBJECT.idFromName("telegram-mcp-global");
+		const stub = env.MCP_OBJECT.get(id);
+
+		// Extract serializable credentials
+		const credentials = {
+			apiId: env.TELEGRAM_API_ID,
+			apiHash: env.TELEGRAM_API_HASH,
+			phoneNumber: env.TELEGRAM_PHONE,
+		};
+
+		// Auth routes - proxy to Durable Object
+		app.get(authPath, (c) => {
+			return (stub as any).handleAuthRequest(
+				c.req.raw,
+				env.AUTH_SECRET_PATH,
+				credentials,
+			);
+		});
+
+		app.get(`${authPath}/status`, (c) => {
+			return (stub as any).handleAuthRequest(
+				c.req.raw,
+				env.AUTH_SECRET_PATH,
+				credentials,
+			);
+		});
+
+		app.post(`${authPath}/start`, (c) => {
+			return (stub as any).handleAuthRequest(
+				c.req.raw,
+				env.AUTH_SECRET_PATH,
+				credentials,
+			);
+		});
+
+		app.post(`${authPath}/verify`, (c) => {
+			return (stub as any).handleAuthRequest(
+				c.req.raw,
+				env.AUTH_SECRET_PATH,
+				credentials,
+			);
+		});
+
+		// MCP routes
+		app.all("/sse/*", (c) => {
+			return TelegramMCP.serveSSE("/sse").fetch(request, env, ctx);
+		});
+
+		app.all("/mcp", (c) => {
+			return TelegramMCP.serve("/mcp").fetch(request, env, ctx);
+		});
+
+		// Root route
+		app.get("/", (c) => {
+			return c.text(
+				`Telegram MCP Server\n\nEndpoints:\n- /sse - MCP SSE endpoint\n- /mcp - MCP HTTP endpoint\n- /${env.AUTH_SECRET_PATH} - Authentication UI`,
+			);
+		});
+
+		return app.fetch(request, env, ctx);
+	},
+};

@@ -1,0 +1,7 @@
+# Telegram API credentials - get from https://my.telegram.org/apps
+TELEGRAM_API_ID=your_api_id_here
+TELEGRAM_API_HASH=your_api_hash_here
+TELEGRAM_PHONE=+1234567890
+
+# Secret path for authentication UI (change this for security)
+AUTH_SECRET_PATH=telegram-auth-secret-path-change-me
