@@ -19,6 +19,7 @@ export class TelegramMCPSession extends DurableObject {
 	private initialized = false;
 	private mcpServer!: McpServer;
 	private mcpHandler: any;
+	private mediaCache: Map<string, { buffer: Buffer; mimeType: string; timestamp: number }> = new Map();
 
 	constructor(state: DurableObjectState, env: Env) {
 		super(state, env);
@@ -64,10 +65,30 @@ export class TelegramMCPSession extends DurableObject {
 			return this.telegramClient.getClient();
 		};
 
+		// Helper to store media in cache and return URL
+		const storeMedia = (buffer: Buffer, mimeType: string): string => {
+			const mediaId = crypto.randomUUID();
+			this.mediaCache.set(mediaId, {
+				buffer,
+				mimeType,
+				timestamp: Date.now(),
+			});
+
+			// Clean up old media (older than 1 hour)
+			const oneHourAgo = Date.now() - 60 * 60 * 1000;
+			for (const [id, media] of this.mediaCache.entries()) {
+				if (media.timestamp < oneHourAgo) {
+					this.mediaCache.delete(id);
+				}
+			}
+
+			return `/media/${mediaId}`;
+		};
+
 		// Register all tools
 		registerChatTools(this.mcpServer, getClient);
 		registerMessageTools(this.mcpServer, getClient);
-		registerMediaTools(this.mcpServer, getClient);
+		registerMediaTools(this.mcpServer, getClient, storeMedia);
 		registerContactTools(this.mcpServer, getClient);
 		registerAdminTools(this.mcpServer, getClient);
 		registerMiscTools(this.mcpServer, getClient);
@@ -177,6 +198,23 @@ export class TelegramMCPSession extends DurableObject {
 					headers: { "Content-Type": "application/json" },
 				});
 			}
+		}
+
+		// Serve cached media
+		if (url.pathname.startsWith("/media/")) {
+			const mediaId = url.pathname.split("/media/")[1];
+			const media = this.mediaCache.get(mediaId);
+
+			if (!media) {
+				return new Response("Media not found or expired", { status: 404 });
+			}
+
+			return new Response(media.buffer, {
+				headers: {
+					"Content-Type": media.mimeType,
+					"Cache-Control": "public, max-age=3600",
+				},
+			});
 		}
 
 		// Handle MCP requests

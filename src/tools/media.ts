@@ -3,12 +3,11 @@ import type { TelegramClient } from "telegram";
 import { Api } from "telegram/tl";
 import { z } from "zod";
 import { normalizeId, formatError } from "../telegram/helpers";
-import { promises as fs } from "node:fs";
-import path from "node:path";
 
 export function registerMediaTools(
 	server: any,
 	getClient: () => TelegramClient,
+	storeMedia?: (buffer: Buffer, mimeType: string) => string,
 ) {
 	// ============================================
 	// SEND_FILE - Send a file to chat
@@ -125,15 +124,12 @@ export function registerMediaTools(
 					};
 				}
 
-				// Download to /tmp
-				const fileName = `telegram_media_${Date.now()}`;
-				const filePath = path.join("/tmp", fileName);
-
-				const downloadedPath = await client.downloadMedia(message, {
-					outputFile: filePath,
+				// Download directly as Buffer (no filesystem needed)
+				const fileBuffer = await client.downloadMedia(message, {
+					outputFile: undefined, // Force download as Buffer
 				});
 
-				if (!downloadedPath) {
+				if (!fileBuffer) {
 					return {
 						content: [
 							{
@@ -142,17 +138,6 @@ export function registerMediaTools(
 							},
 						],
 					};
-				}
-
-				// Read file and convert to base64
-				const fileBuffer = await fs.readFile(downloadedPath.toString());
-				const base64 = fileBuffer.toString("base64");
-
-				// Clean up temp file
-				try {
-					await fs.unlink(downloadedPath.toString());
-				} catch {
-					// Ignore cleanup errors
 				}
 
 				// Determine media type
@@ -183,11 +168,32 @@ export function registerMediaTools(
 					}
 				}
 
+				const buffer = Buffer.from(fileBuffer);
+
+				// If storeMedia is available, use it to serve media via URL
+				if (storeMedia) {
+					const mediaPath = storeMedia(buffer, mimeType);
+					const result = {
+						message_id: messageId,
+						media_type: mediaType,
+						mime_type: mimeType,
+						size: buffer.length,
+						url: mediaPath,
+						note: "Media is cached for 1 hour. Access it at the provided URL.",
+					};
+
+					return {
+						content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+					};
+				}
+
+				// Fallback to base64 if storeMedia not available
+				const base64 = buffer.toString("base64");
 				const result = {
 					message_id: messageId,
 					media_type: mediaType,
 					mime_type: mimeType,
-					size: fileBuffer.length,
+					size: buffer.length,
 					base64_data: base64,
 				};
 

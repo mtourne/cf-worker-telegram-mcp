@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-This is a **Telegram MCP (Model Context Protocol) Server** that runs on Cloudflare Workers. It provides AI agents with full access to Telegram messaging through 9 MCP tools. The implementation uses gramjs (not Telethon) to work in the Workers environment, with Durable Objects for session persistence via Drizzle ORM.
+This is a **Telegram MCP (Model Context Protocol) Server** that runs on Cloudflare Workers. It provides AI agents with full access to Telegram messaging through 100+ MCP tools organized into 7 categories. The implementation uses gramjs (not Telethon) to work in the Workers environment, with Durable Objects for session persistence via Drizzle ORM.
 
 ## Development Commands
 
@@ -36,10 +36,14 @@ npm run db:migrate   # Apply migrations
 
 ### Core Components
 
-1. **`src/index.ts`** - Main worker entry point
-   - Exports `TelegramMCP` class (extends `McpAgent` from `agents/mcp`)
-   - Defines all 9 MCP tools in `init()` method
-   - Handles routing: `/sse`, `/mcp`, `/{AUTH_SECRET_PATH}/*`
+1. **`src/index.ts`** - Main worker and Durable Object
+   - **Main Worker**: Simple proxy that routes requests to Durable Object
+   - **`TelegramMCPSession` Durable Object**: Contains everything:
+     - Telegram client (gramjs)
+     - MCP Server with all tools
+     - MCP Handler (via `createMcpHandler`)
+     - Media cache for serving downloaded files
+   - Routes: `/mcp`, `/{AUTH_SECRET_PATH}/*`, `/media/{uuid}`
    - Uses a **single global Durable Object instance** (`telegram-mcp-global`)
 
 2. **`src/telegram/client.ts`** - Telegram client wrapper
@@ -58,12 +62,23 @@ npm run db:migrate   # Apply migrations
    - Communicates with `/{AUTH_SECRET_PATH}/status`, `/start`, `/verify` endpoints
    - Handles phone code submission and 2FA password
 
+5. **`src/tools/`** - MCP tool implementations
+   - `chats.ts` - Chat and group management tools
+   - `messages.ts` - Message sending, editing, retrieving
+   - `media.ts` - Media download/upload, photo/video/voice handling
+   - `contacts.ts` - Contact management
+   - `admin.ts` - Admin tools for groups
+   - `misc.ts` - Miscellaneous utilities
+   - `search.ts` - Search functionality
+
 ### Key Technical Constraints
 
 - **gramjs compatibility**: Uses `telegram` package (gramjs), not Telethon. This is critical for Cloudflare Workers compatibility.
-- **Node.js compat mode**: `wrangler.jsonc` has `"compatibility_flags": ["nodejs_compat"]` to enable `/tmp` filesystem for media downloads.
-- **Single Durable Object**: All state is managed by one global DO instance. No per-user isolation.
-- **Media handling**: Files download to `/tmp`, convert to base64, then cleanup. Never return file paths to LLMs.
+- **Node.js compat mode**: `wrangler.jsonc` has `"compatibility_flags": ["nodejs_compat"]` for Buffer support.
+- **Single Durable Object**: All state (Telegram client, MCP server, media cache) lives in one DO instance.
+- **No filesystem**: Media downloads happen in-memory as Buffers. No `/tmp` filesystem usage.
+- **Media caching**: Downloaded media is cached in memory and served via `/media/{uuid}` URLs for 1 hour.
+- **Serialization boundary**: Telegram client MUST stay inside the Durable Object - it cannot be serialized.
 
 ### Environment Variables
 
@@ -73,26 +88,22 @@ Required in `.dev.vars` (local) or as Cloudflare secrets (production):
 - `TELEGRAM_PHONE` - Phone number with country code (e.g., `+1234567890`)
 - `AUTH_SECRET_PATH` - Secret URL path for auth UI (also in `wrangler.jsonc` as a var)
 
-### MCP Tools (9 Total)
+### MCP Tools (100+ Total)
 
-All tools check authentication status first. If not authenticated, return error message.
+All tools are organized into modular files in `src/tools/`. Each tool:
+1. Accepts parameters via Zod schemas
+2. Gets the Telegram client synchronously (inside the DO)
+3. Returns MCP response format: `{ content: [{ type: "text", text: "..." }] }`
+4. Handles errors with `formatError()` helper
 
-**Messaging:**
-- `send_message(chat, message, file?, replyTo?)` - Send messages with optional file/reply
-- `edit_message(chat, messageId, newText)` - Edit sent messages
-- `delete_message(chat, messageIds[])` - Delete one or more messages
-- `get_messages(chat, limit=10, offsetId?, startDate?, endDate?, unread?, markAsRead?)` - Retrieve messages with filtering
-
-**Discovery:**
-- `search_dialogs(query, limit=10, globalSearch?)` - Search dialogs (local or global via `contacts.Search`)
-- `message_from_link(link)` - Get message from Telegram link (t.me/channel/123)
-
-**Drafts:**
-- `get_draft(chat)` - Retrieve draft message
-- `set_draft(chat, message?)` - Set or clear draft
-
-**Media:**
-- `media_download(chat, messageId)` - Download media as base64 (includes mediaType, mimeType, size)
+**Tool Categories:**
+- **Chats**: `get_dialogs`, `get_chat_info`, `create_group`, `add_chat_members`, etc.
+- **Messages**: `send_message`, `edit_message`, `delete_message`, `get_messages`, etc.
+- **Media**: `download_media`, `send_file`, `send_voice`, `get_media_info`, etc.
+- **Contacts**: `list_contacts`, `add_contact`, `delete_contact`, `block_user`, etc.
+- **Admin**: `promote_admin`, `ban_user`, `kick_user`, `pin_message`, etc.
+- **Search**: `search_dialogs`, `search_global`, `message_from_link`, etc.
+- **Misc**: `get_me`, `forward_messages`, `mark_read`, etc.
 
 ### Authentication Flow
 
@@ -103,26 +114,64 @@ All tools check authentication status first. If not authenticated, return error 
 5. Session string saved to Durable Objects SQLite via Drizzle ORM
 6. `auth_state` in DB updated: `unauthenticated` → `awaiting_code` → `authenticated`
 
+### Media Handling
+
+**Download Flow:**
+1. Tool calls `client.downloadMedia(message, { outputFile: undefined })`
+2. Returns Buffer directly (no filesystem)
+3. Buffer is stored in `mediaCache` Map with UUID
+4. Returns URL: `/media/{uuid}` instead of base64
+5. LLM gets lightweight JSON with URL
+6. Media expires after 1 hour (automatic cleanup)
+
+**Access:**
+- `GET /media/{uuid}` serves cached media with proper Content-Type
+- Returns 404 if media not found or expired
+
 ### Type System
 
 - `worker-configuration.d.ts` - Auto-generated by `wrangler types`
-- `custom-env.d.ts` - Extends `Cloudflare.Env` with custom secrets (TELEGRAM_API_ID, etc.)
+- `custom-env.d.ts` - Extends `Cloudflare.Env` with custom secrets
 - Both files are included in `tsconfig.json`
 
 ### Common Patterns
 
 **Adding a new MCP tool:**
-1. Add tool definition in `src/index.ts` `init()` method using `this.server.tool(name, schema, handler)`
-2. Use Zod schemas (`z.string()`, `z.number()`, etc.) for parameters
-3. Always check `await this.telegramClient.isAuthenticated()` first
-4. Use `this.telegramClient.getClient()` to access gramjs `TelegramClient`
-5. Return MCP response format: `{ content: [{ type: "text", text: "..." }] }`
-6. Catch errors and return error messages in same format
+1. Choose appropriate file in `src/tools/` (or create new category)
+2. Define tool using `server.tool(name, schema, handler)`
+3. Use Zod schemas (`z.string()`, `z.number()`, etc.) for parameters
+4. Call `const client = getClient()` (synchronous, inside DO)
+5. Perform Telegram API operations
+6. Return `{ content: [{ type: "text", text: "..." }] }`
+7. Wrap in try/catch and use `formatError()` for errors
+
+**Example:**
+```typescript
+server.tool(
+  "my_tool",
+  {
+    param: z.string().describe("Parameter description"),
+  },
+  async ({ param }: { param: string }) => {
+    try {
+      const client = getClient();
+      const result = await client.someMethod(param);
+      return {
+        content: [{ type: "text", text: JSON.stringify(result) }],
+      };
+    } catch (error: any) {
+      return {
+        content: [{ type: "text", text: formatError("CATEGORY", "my_tool", error) }],
+      };
+    }
+  }
+);
+```
 
 **Modifying authentication flow:**
 - Update `src/telegram/client.ts` for auth logic
 - Update `src/ui/auth.html` for UI changes
-- Update `handleAuthRequest()` in `src/index.ts` for endpoint changes
+- Auth endpoints are in Durable Object's `fetch()` method
 
 **Database schema changes:**
 1. Modify `src/db/schema.ts`
@@ -131,11 +180,14 @@ All tools check authentication status first. If not authenticated, return error 
 
 ### Important Gotchas
 
-- **gramjs API differences**: gramjs uses `Api.messages.GetPeerDialogs` with `InputDialogPeer`, not raw entities. See `get_draft` implementation.
-- **Unread messages**: gramjs doesn't expose `msg.unread`. Use `!msg.out` to filter for incoming messages instead.
-- **2FA password**: Don't use `client.computeCheck()`. Use `Api.InputCheckPasswordSRP` with password buffer.
-- **Media downloads**: Always use `/tmp` path, then read to base64, then cleanup. Never expose `/tmp` paths.
-- **Session persistence**: StringSession is serialized to text and stored in `sessions` table. Load on initialization.
+- **Serialization**: Telegram client CANNOT cross the Durable Object boundary. Keep all client operations inside the DO.
+- **getClient() is synchronous**: Since we're inside the DO, `getClient()` returns the client directly (not a Promise).
+- **No filesystem**: Use `client.downloadMedia(message, { outputFile: undefined })` to get a Buffer instead of writing to disk.
+- **Media URLs**: Always return `/media/{uuid}` URLs instead of base64 for images/videos to avoid overloading LLM context.
+- **gramjs API differences**: gramjs uses `Api.messages.GetPeerDialogs` with `InputDialogPeer`, not raw entities.
+- **Unread messages**: gramjs doesn't expose `msg.unread`. Use `!msg.out` to filter for incoming messages.
+- **2FA password**: Use `Api.InputCheckPasswordSRP` with password buffer.
+- **Session persistence**: StringSession is serialized to text and stored in `sessions` table.
 - **Global search**: Use `Api.contacts.Search` for global search, not `client.getDialogs()`.
 
 ### Deployment Notes
@@ -153,3 +205,38 @@ All tools check authentication status first. If not authenticated, return error 
 4. Visit `http://localhost:8787/telegram-auth-secret-change-me` (or your custom path)
 5. Complete phone verification flow
 6. Session persists in Durable Object storage
+
+### Endpoints
+
+- **`/`** - Root info page
+- **`/mcp`** - MCP protocol endpoint (for MCP clients)
+- **`/{AUTH_SECRET_PATH}`** - Authentication UI
+- **`/{AUTH_SECRET_PATH}/status`** - Auth status check
+- **`/{AUTH_SECRET_PATH}/start`** - Start auth flow
+- **`/{AUTH_SECRET_PATH}/verify`** - Submit verification code
+- **`/{AUTH_SECRET_PATH}/clear`** - Clear session
+- **`/media/{uuid}`** - Serve cached media files
+
+### Connecting MCP Clients
+
+Configure your MCP client (Claude Desktop, Cursor, etc.) with:
+```json
+{
+  "mcpServers": {
+    "telegram": {
+      "url": "http://localhost:8787/mcp"
+    }
+  }
+}
+```
+
+For production deployment, use your Workers URL:
+```json
+{
+  "mcpServers": {
+    "telegram": {
+      "url": "https://your-worker.workers.dev/mcp"
+    }
+  }
+}
+```
